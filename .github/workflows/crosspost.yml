@@ -1,0 +1,98 @@
+name: Cross-post X to Mastodon & Bluesky
+
+on:
+  schedule:
+    # Runs every 15 minutes
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview posts without publishing or updating state"
+        type: boolean
+        default: false
+      init_state:
+        description: "Seed state with current feed items without publishing them"
+        type: boolean
+        default: false
+
+concurrency:
+  group: x-crossposter
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  crosspost:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Checkout state branch
+        run: |
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            git fetch origin state:refs/remotes/origin/state
+            git worktree add .state-branch origin/state
+            git -C .state-branch checkout -B state
+          else
+            git worktree add --orphan -b state .state-branch
+            printf '{\n  "posts": {},\n  "version": 1\n}\n' > .state-branch/state.json
+          fi
+
+      - name: Run cross-poster
+        id: run_crossposter
+        env:
+          X_RSS_URLS: ${{ vars.X_RSS_URLS }}
+          X_USERNAME: ${{ vars.X_USERNAME || 'gelecekbilimde' }}
+          POST_LANGUAGE: ${{ vars.POST_LANGUAGE || 'tr' }}
+          INCLUDE_RETWEETS: ${{ vars.INCLUDE_RETWEETS || 'false' }}
+          INCLUDE_REPLIES: ${{ vars.INCLUDE_REPLIES || 'false' }}
+          APPEND_X_LINK: ${{ vars.APPEND_X_LINK || 'false' }}
+          REWRITE_NITTER_LINKS: ${{ vars.REWRITE_NITTER_LINKS || 'true' }}
+          MAX_POSTS_PER_RUN: ${{ vars.MAX_POSTS_PER_RUN || '5' }}
+          MAX_POST_AGE_HOURS: ${{ vars.MAX_POST_AGE_HOURS || '24' }}
+          MASTODON_INSTANCE: ${{ vars.MASTODON_INSTANCE }}
+          MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
+          MASTODON_VISIBILITY: ${{ vars.MASTODON_VISIBILITY || 'public' }}
+          MASTODON_CHAR_LIMIT: ${{ vars.MASTODON_CHAR_LIMIT || '500' }}
+          BSKY_PDS_URL: ${{ vars.BSKY_PDS_URL || 'https://bsky.social' }}
+          BSKY_HANDLE: ${{ vars.BSKY_HANDLE }}
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          BSKY_CHAR_LIMIT: ${{ vars.BSKY_CHAR_LIMIT || '300' }}
+          STATE_FILE_PATH: .state-branch/state.json
+          LOCK_FILE_PATH: /tmp/x-crossposter.lock
+        run: |
+          ARGS=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "${{ inputs.init_state }}" = "true" ]; then
+            ARGS+=(--init-state)
+          fi
+          python3 crosspost.py "${ARGS[@]}"
+
+      - name: Persist updated state
+        # Always persist state (unless dry-run) so a partial failure on one platform
+        # never causes a duplicate post on the platform that already succeeded.
+        if: always() && inputs.dry_run != true && hashFiles('.state-branch/state.json') != ''
+        run: |
+          cd .state-branch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(state): update crosspost state"
+            git push origin state
+          else
+            echo "No state changes to commit."
+          fi

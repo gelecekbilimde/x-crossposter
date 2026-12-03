@@ -1,0 +1,95 @@
+# x-crossposter
+
+Automatically cross-posts X (Twitter) posts from an RSS/Atom feed (Nitter, RSSHub, RSS.app, etc.) to **Mastodon** and **Bluesky** for **Gelecek Bilimde**.
+
+## Features
+
+- **Zero X API costs** — reads from one or more RSS/Atom feeds (`X_RSS_URLS` supports comma-separated fallback URLs).
+- **Per-platform state tracking** (`state.json`) — canonicalizes posts by tweet ID so switching RSS providers will not duplicate posts. If one platform fails temporarily, the next run retries only that platform.
+- **Media support** — downloads up to 4 images per post with alt text, attaches them to Mastodon (`/api/v2/media`) and Bluesky (`uploadBlob`), automatically compresses images >976 KB for Bluesky, and attaches image `aspectRatio` metadata.
+- **Bluesky rich-text facets** — computes UTF-8 byte offsets for URLs and Unicode `#hashtags` (including Turkish characters `ğüşıöçĞÜŞİÖÇ`) so links and tags are clickable.
+- **Smart filtering & formatting** — skips retweets/replies by default, rewrites Nitter links back to `x.com`, truncates cleanly on word boundaries, and caps posts per run.
+- **Runs anywhere** — works via **GitHub Actions**, **systemd user timer**, or **cron**.
+
+---
+
+## Quick Start (Local)
+
+1. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. **Configure credentials:**
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` and fill in:
+   - `X_RSS_URLS` — your X RSS feed URL(s), comma-separated for fallbacks.
+   - `MASTODON_INSTANCE` & `MASTODON_ACCESS_TOKEN` — in Mastodon go to **Preferences -> Development -> New Application** with scopes `write:media` and `write:statuses`.
+   - `BSKY_HANDLE` & `BSKY_APP_PASSWORD` — in Bluesky go to **Settings -> Privacy and Security -> App Passwords** (never use your main account password).
+
+3. **Seed initial state (recommended before first live run):**
+   Marks all currently visible posts in the feed as already seen so you do not flood Mastodon/Bluesky with older posts:
+   ```bash
+   python3 crosspost.py --init-state
+   ```
+
+4. **Preview with dry run:**
+   ```bash
+   python3 crosspost.py --dry-run -v
+   ```
+
+5. **Run live:**
+   ```bash
+   python3 crosspost.py
+   ```
+
+---
+
+## Running Automatically
+
+### Option 1: GitHub Actions (`.github/workflows/crosspost.yml`)
+
+The workflow runs every 15 minutes and stores `state.json` on a dedicated `state` branch (keeping `main` history clean and avoiding cache eviction).
+
+1. In your GitHub repo (`gelecekbilimde/x-crossposter`), go to **Settings -> Secrets and variables -> Actions**:
+   - **Secrets:**
+     - `MASTODON_ACCESS_TOKEN`
+     - `BSKY_APP_PASSWORD`
+   - **Variables:**
+     - `X_RSS_URLS` (required, e.g. `https://nitter.net/gelecekbilimde/rss`)
+     - `MASTODON_INSTANCE` (e.g. `https://mastodon.social`)
+     - `BSKY_HANDLE` (e.g. `gelecekbilimde.bsky.social`)
+     - Optional overrides: `X_USERNAME`, `POST_LANGUAGE`, `INCLUDE_RETWEETS`, `INCLUDE_REPLIES`, `APPEND_X_LINK`, `MAX_POSTS_PER_RUN`, `MAX_POST_AGE_HOURS`, `MASTODON_VISIBILITY`, `MASTODON_CHAR_LIMIT`, `BSKY_CHAR_LIMIT`, `BSKY_PDS_URL`.
+2. Go to **Actions -> Cross-post X to Mastodon & Bluesky -> Run workflow** with **`init_state = true`** once to seed the `state` branch without posting old items.
+3. Subsequent scheduled runs will automatically cross-post new X posts.
+
+### Option 2: systemd User Timer (Linux)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/x-crossposter.service systemd/x-crossposter.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now x-crossposter.timer
+systemctl --user list-timers x-crossposter.timer
+```
+
+Check logs:
+```bash
+journalctl --user -u x-crossposter.service -n 50
+```
+
+### Option 3: Cron
+
+```cron
+*/10 * * * * /usr/bin/python3 /home/baris/gelecekbilimde-repos/x-crossposter/crosspost.py >> /home/baris/gelecekbilimde-repos/x-crossposter/crosspost.log 2>&1
+```
+
+---
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
