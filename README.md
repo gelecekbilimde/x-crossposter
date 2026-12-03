@@ -51,14 +51,19 @@ Automatically cross-posts X (Twitter) posts from an RSS/Atom feed (Nitter, RSSHu
 
 ### Option 1: GitHub Actions (`.github/workflows/crosspost.yml`)
 
-The workflow runs every 15 minutes and stores `state.json` on a dedicated `state` branch (keeping `main` history clean and avoiding cache eviction).
+The workflow runs every 30 minutes and stores `state.json` on a dedicated `state` branch (keeping `main` history clean and avoiding cache eviction).
+
+Public Nitter instances block GitHub's runners and RSS.app no longer creates X feeds, so each run starts a temporary [RSSHub](https://docs.rsshub.app/) container next to the job and reads `http://localhost:1200/twitter/user/<X_USERNAME>`. RSSHub needs the `auth_token` cookie of an X account to read X. **Use a spare, throwaway X account, never the main one:** automated reading is against X's rules and the account may be locked. The cookie also expires from time to time; when runs start failing at the feed step, log the spare account in again and replace the secret.
+
+To get the cookie: log into the spare account on x.com in a browser, open DevTools -> Application (Storage) -> Cookies -> `https://x.com`, and copy the value of `auth_token`.
 
 1. In your GitHub repo (`gelecekbilimde/x-crossposter`), go to **Settings -> Secrets and variables -> Actions**:
    - **Secrets:**
      - `MASTODON_ACCESS_TOKEN`
      - `BSKY_APP_PASSWORD`
+     - `TWITTER_AUTH_TOKEN` (the spare X account's `auth_token` cookie, used by RSSHub)
    - **Variables:**
-     - `X_RSS_URLS` (required, e.g. `https://nitter.net/gelecekbilimde/rss`)
+     - `X_RSS_URLS` (optional; leave it unset to use the built-in RSSHub feed, or set your own comma-separated feed URLs)
      - `MASTODON_INSTANCE` (e.g. `https://mastodon.social`)
      - `BSKY_HANDLE` (e.g. `gelecekbilimde.bsky.social`)
      - Optional overrides: `X_USERNAME`, `POST_LANGUAGE`, `INCLUDE_RETWEETS`, `INCLUDE_REPLIES`, `APPEND_X_LINK`, `MAX_POSTS_PER_RUN`, `MAX_POST_AGE_HOURS`, `MASTODON_VISIBILITY`, `MASTODON_CHAR_LIMIT`, `BSKY_CHAR_LIMIT`, `BSKY_PDS_URL`.

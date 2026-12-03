@@ -2,8 +2,8 @@ name: Cross-post X to Mastodon & Bluesky
 
 on:
   schedule:
-    # Runs every 15 minutes
-    - cron: "*/15 * * * *"
+    # Runs every 30 minutes (kept modest so the RSSHub X account isn't flagged)
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -25,6 +25,16 @@ permissions:
 jobs:
   crosspost:
     runs-on: ubuntu-latest
+    services:
+      # Temporary RSSHub instance that turns the X profile into an RSS feed.
+      # It reads X with the auth_token cookie of a spare (throwaway) X account.
+      rsshub:
+        image: diygod/rsshub:latest
+        ports:
+          - 1200:1200
+        env:
+          NODE_ENV: production
+          TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,10 +59,28 @@ jobs:
             printf '{\n  "posts": {},\n  "version": 1\n}\n' > .state-branch/state.json
           fi
 
+      - name: Wait for RSSHub
+        env:
+          HAS_TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TWITTER_AUTH_TOKEN" != "true" ]; then
+            echo "::warning::TWITTER_AUTH_TOKEN secret is not set; RSSHub cannot read X."
+          fi
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://localhost:1200/; then
+              echo "RSSHub is up."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::RSSHub did not start within 60 seconds."
+          exit 1
+
       - name: Run cross-poster
         id: run_crossposter
         env:
-          X_RSS_URLS: ${{ vars.X_RSS_URLS }}
+          # Default: the local RSSHub feed (replies and retweets excluded server-side).
+          X_RSS_URLS: ${{ vars.X_RSS_URLS || format('http://localhost:1200/twitter/user/{0}/excludeReplies=1&includeRts=0', vars.X_USERNAME || 'gelecekbilimde') }}
           X_USERNAME: ${{ vars.X_USERNAME || 'gelecekbilimde' }}
           POST_LANGUAGE: ${{ vars.POST_LANGUAGE || 'tr' }}
           INCLUDE_RETWEETS: ${{ vars.INCLUDE_RETWEETS || 'false' }}
