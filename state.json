@@ -125,6 +125,15 @@
       "seeded": false,
       "updated_at": "2026-12-05T04:33:34.343921+00:00",
       "x_url": "https://x.com/gelecekbilimde/status/2129070763718123849"
+    },
+    "2129078318129463776": {
+      "bsky_uri": "at://did:plc:n64tz6metyml4psllkyh7fcv/app.bsky.feed.post/3n3vjspbh652r",
+      "created_at": "2026-12-05T05:05:35.462387+00:00",
+      "mastodon_id": "117731959344950437",
+      "published_at": "2026-12-05T05:00:02+00:00",
+      "seeded": false,
+      "updated_at": "2026-12-05T05:05:35.462387+00:00",
+      "x_url": "https://x.com/gelecekbilimde/status/2129078318129463776"
     }
   },
   "version": 1
