@@ -430,7 +430,7 @@ def _rsshub_thread_feed() -> bytes:
         <title>Re @gelecekbilimde Kaynaklar ve Referanslar</title>
         <link>https://x.com/gelecekbilimde/status/1003</link>
         <pubDate>{t_r2}</pubDate>
-        <description><![CDATA[{ctx_r1}Re @gelecekbilimde Kaynaklar ve Referanslar<br>https://builtin.com/artificial-intelligence/eliza-effect]]></description>
+        <description><![CDATA[{ctx_r1}Re Kaynaklar ve Referanslar<br>https://builtin.com/artificial-intelligence/eliza-effect]]></description>
       </item>
       <item>
         <title>Re @someone Teşekkürler!</title>
@@ -473,6 +473,7 @@ class TestThreadsVideoMentions(unittest.TestCase):
         r2 = by_id["1003"]
         self.assertTrue(r2.is_self_reply)
         self.assertEqual(r2.reply_to_id, "1002")  # direct parent = last context link
+        self.assertTrue(r2.text.startswith("Kaynaklar"))  # bare "Re " (no @user) removed too
 
         other = by_id["1004"]
         self.assertTrue(other.is_reply)

@@ -608,7 +608,10 @@ def parse_feed(
         )
 
         # RSSHub marks replies with a "Re " prefix in front of the text ("Re @user ...").
-        rsshub_reply_prefix = bool(re.match(r"^(?:Re|↩️)\s+@", text))
+        # X often drops the leading "@user" of replies, leaving just "Re <text>"; the reply context confirms it.
+        rsshub_reply_prefix = bool(
+            re.match(r"^(?:Re|↩️)\s+@", text) or (parser.reply_context_links and re.match(r"^(?:Re|↩️)\s", text))
+        )
         if rsshub_reply_prefix:
             text = re.sub(r"^(?:Re|↩️)\s+", "", text)
 
