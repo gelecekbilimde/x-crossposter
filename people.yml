@@ -1,0 +1,19 @@
+# People to tag on Mastodon and Bluesky when a cross-posted X post mentions them.
+#
+# A post is matched when it contains the person's name (e.g. "Sunan: Barış Bayraktar")
+# or their X @handle. On each platform the person is then mentioned with their handle there:
+#   "Barış Bayraktar"  ->  "Barış Bayraktar (@astrobaris@scicomm.xyz)"   on Mastodon
+#                     ->  "Barış Bayraktar (@astrobaris.bsky.social)"   on Bluesky
+#   "@xhandle"         ->  replaced by their Mastodon / Bluesky handle
+# Leave a field empty if the person has no account there (e.g. no X account).
+#
+# Fields:
+#   name:     full name as it is written in posts (matching ignores upper/lower case)
+#   x:        X handle without @ (optional)
+#   mastodon: full Mastodon handle, "@user@server"
+#   bluesky:  Bluesky handle without @, e.g. "user.bsky.social"
+
+- name: Barış Bayraktar
+  x:
+  mastodon: "@astrobaris@scicomm.xyz"
+  bluesky: astrobaris.bsky.social

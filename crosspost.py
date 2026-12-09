@@ -38,6 +38,11 @@ DEFAULT_USER_AGENT = "gelecekbilimde-x-crossposter/1.0 (+https://github.com/gele
 BSKY_MAX_IMAGE_BYTES = 976_000  # Bluesky blob limit is 1,000,000 bytes (~976.56 KiB)
 MAX_IMAGES = 4
 HTTP_TIMEOUT = 25
+VIDEO_TIMEOUT = 180
+MAX_VIDEO_BYTES = 100_000_000  # Bluesky's video limit; most Mastodon servers allow ~40-100 MB
+BSKY_VIDEO_SERVICE = "https://video.bsky.app"
+# How long after the previous own post a self-reply without reply context is still treated as its thread
+SELF_THREAD_FALLBACK_WINDOW = timedelta(hours=6)
 
 TWEET_ID_RE = re.compile(r"/status(?:es)?/(\d+)")
 URL_RE = re.compile(r"https?://[^\s<>()\"']+")
@@ -50,6 +55,25 @@ TRAILING_PUNCT = ".,;:!?)]}\"'"
 class MediaItem:
     url: str
     alt: str = ""
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclasses.dataclass
+class Person:
+    """Someone to tag on Mastodon/Bluesky when a post names them (they may have no X account)."""
+
+    name: str = ""
+    x: str = ""
+    mastodon: str = ""  # "@user@instance"
+    bluesky: str = ""  # "handle.bsky.social" (no @)
+
+    def handle_for(self, platform: str) -> str:
+        if platform == "mastodon" and self.mastodon:
+            return "@" + self.mastodon.lstrip("@")
+        if platform == "bluesky" and self.bluesky:
+            return "@" + self.bluesky.lstrip("@")
+        return ""
 
 
 @dataclasses.dataclass
@@ -72,6 +96,10 @@ class FeedPost:
     is_retweet: bool
     is_reply: bool
     media: list[MediaItem] = dataclasses.field(default_factory=list)
+    videos: list[MediaItem] = dataclasses.field(default_factory=list)
+    reply_to_id: str | None = None
+    reply_to_user: str | None = None
+    is_self_reply: bool = False
 
 
 @dataclasses.dataclass
@@ -84,6 +112,9 @@ class Config:
     # Filtering & formatting
     include_retweets: bool = False
     include_replies: bool = False
+    include_self_threads: bool = True
+    include_videos: bool = True
+    people: list[Person] = dataclasses.field(default_factory=list)
     append_x_link: bool = False
     rewrite_nitter_links: bool = True
     max_posts_per_run: int = 5
@@ -147,6 +178,33 @@ def _env_int(name: str, default: int) -> int:
     return int(val.strip())
 
 
+def load_people(path: Path) -> list[Person]:
+    """Load the people-to-mention list (YAML list of {name, x, mastodon, bluesky}). Missing file = empty."""
+    if not path.is_file():
+        return []
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:  # pragma: no cover
+        LOG.warning("PyYAML is not installed; ignoring %s", path)
+        return []
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    if isinstance(raw, dict):
+        raw = raw.get("people") or []
+    people: list[Person] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        person = Person(
+            name=str(entry.get("name") or "").strip(),
+            x=str(entry.get("x") or "").lstrip("@").strip(),
+            mastodon=str(entry.get("mastodon") or "").strip(),
+            bluesky=str(entry.get("bluesky") or "").lstrip("@").strip(),
+        )
+        if (person.name or person.x) and (person.mastodon or person.bluesky):
+            people.append(person)
+    return people
+
+
 def load_config(base_dir: Path) -> Config:
     rss_raw = os.environ.get("X_RSS_URLS") or os.environ.get("X_RSS_URL", "")
     rss_urls = [u.strip() for u in rss_raw.split(",") if u.strip()]
@@ -162,6 +220,9 @@ def load_config(base_dir: Path) -> Config:
         x_username=os.environ.get("X_USERNAME", "gelecekbilimde").lstrip("@").strip(),
         include_retweets=_env_bool("INCLUDE_RETWEETS", False),
         include_replies=_env_bool("INCLUDE_REPLIES", False),
+        include_self_threads=_env_bool("INCLUDE_SELF_THREADS", True),
+        include_videos=_env_bool("INCLUDE_VIDEOS", True),
+        people=load_people(Path(os.environ.get("PEOPLE_FILE", str(base_dir / "people.yml"))).expanduser()),
         append_x_link=_env_bool("APPEND_X_LINK", False),
         rewrite_nitter_links=_env_bool("REWRITE_NITTER_LINKS", True),
         max_posts_per_run=_env_int("MAX_POSTS_PER_RUN", 5),
@@ -260,16 +321,64 @@ class _FeedHTMLParser(HTMLParser):
         self.rewrite_nitter_links = rewrite_nitter_links
         self._chunks: list[str] = []
         self.images: list[MediaItem] = []
+        self.videos: list[MediaItem] = []
+        # RSSHub (includeReplyContext=1) prepends the parent posts in <div class="rsshub-reply-context">.
+        # Its links are collected (the last one is the direct parent) and its text/media are skipped.
+        self.reply_context_links: list[str] = []
+        self._reply_context_depth = 0
         self._in_ignored_tag = 0
         self._current_href: str | None = None
         self._link_text_parts: list[str] = []
+        self._current_video: MediaItem | None = None
+
+    @staticmethod
+    def _int_attr(value: str) -> int | None:
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    def _add_video(self, src: str, attr_map: dict[str, str]) -> MediaItem | None:
+        src = src.strip()
+        if not src:
+            return None
+        resolved = urllib.parse.urljoin(self.base_url, src)
+        if any(v.url == resolved for v in self.videos):
+            return None
+        item = MediaItem(
+            url=resolved,
+            width=self._int_attr(attr_map.get("width", "")),
+            height=self._int_attr(attr_map.get("height", "")),
+        )
+        self.videos.append(item)
+        return item
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
 
+        if self._reply_context_depth:
+            if tag == "div":
+                self._reply_context_depth += 1
+            elif tag == "a" and attr_map.get("href"):
+                self.reply_context_links.append(urllib.parse.urljoin(self.base_url, attr_map["href"].strip()))
+            return
+        if tag == "div" and "rsshub-reply-context" in attr_map.get("class", "").split():
+            self._reply_context_depth = 1
+            return
+
         if tag in ("script", "style"):
             self._in_ignored_tag += 1
+            return
+
+        if tag == "video":
+            # Hidden 0x0 copies (RSSHub "pics prefix") repeat the same src and are de-duplicated
+            self._current_video = self._add_video(attr_map.get("src", ""), attr_map)
+            return
+        if tag == "source":
+            if attr_map.get("type", "video/mp4").lower().startswith("video/") or not attr_map.get("type"):
+                self._add_video(attr_map.get("src", ""), attr_map)
             return
 
         if tag == "br":
@@ -290,6 +399,13 @@ class _FeedHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
+        if self._reply_context_depth:
+            if tag == "div":
+                self._reply_context_depth -= 1
+            return
+        if tag == "video":
+            self._current_video = None
+            return
         if tag in ("script", "style") and self._in_ignored_tag > 0:
             self._in_ignored_tag -= 1
             return
@@ -306,7 +422,7 @@ class _FeedHTMLParser(HTMLParser):
                 self._append(rendered)
 
     def handle_data(self, data: str) -> None:
-        if self._in_ignored_tag > 0:
+        if self._in_ignored_tag > 0 or self._reply_context_depth or self._current_video is not None:
             return
         if self._current_href is not None:
             self._link_text_parts.append(data)
@@ -490,11 +606,49 @@ def parse_feed(
             re.match(r"^(?:RT\s+by\s+@|RT\s+@|Re\s+tweeted|🔁)", title_clean, re.IGNORECASE)
             or re.match(r"^RT\s+@", text)
         )
+
+        # RSSHub marks replies with a "Re " prefix in front of the text ("Re @user ...").
+        rsshub_reply_prefix = bool(re.match(r"^(?:Re|↩️)\s+@", text))
+        if rsshub_reply_prefix:
+            text = re.sub(r"^(?:Re|↩️)\s+", "", text)
+
+        reply_to_id: str | None = None
+        reply_to_user: str | None = None
+        if parser.reply_context_links:
+            parent_url = next(
+                (u for u in reversed(parser.reply_context_links) if TWEET_ID_RE.search(urllib.parse.urlparse(u).path)),
+                "",
+            )
+            if parent_url:
+                reply_to_id, _ = canonicalize_x_url(parent_url)
+                parts = [p for p in urllib.parse.urlparse(parent_url).path.strip("/").split("/") if p]
+                if parts:
+                    reply_to_user = parts[0]
+
+        leading = re.match(r"^((?:@\w{1,15}\s+)+)", text)
+        leading_mentions = re.findall(r"@(\w{1,15})", leading.group(1)) if leading else []
+        if reply_to_user is None and leading_mentions and (rsshub_reply_prefix or re.match(r"^R\s+to\s+@", title_clean, re.IGNORECASE)):
+            reply_to_user = leading_mentions[0]
+
         is_reply = bool(
-            re.match(r"^R\s+to\s+@", title_clean, re.IGNORECASE)
+            reply_to_id
+            or rsshub_reply_prefix
+            or re.match(r"^R\s+to\s+@", title_clean, re.IGNORECASE)
             or re.match(r"^Re\s+@", title_clean, re.IGNORECASE)
             or text.startswith("@")
         )
+        own = x_username.lower().lstrip("@")
+        is_self_reply = bool(
+            is_reply
+            and own
+            and reply_to_user is not None
+            and reply_to_user.lower() == own
+            # Only our own handle may lead the text: "@gelecekbilimde @someone ..." is a reply to someone else too
+            and all(m.lower() == own for m in leading_mentions)
+        )
+        if is_self_reply and leading:
+            # X keeps "@gelecekbilimde " at the start of self-replies; it is noise on other platforms
+            text = text[leading.end():].lstrip()
 
         media_items: list[MediaItem] = []
         seen_urls: set[str] = set()
@@ -509,12 +663,18 @@ def parse_feed(
         for item in parser.images:
             add_media(item.url, item.alt)
 
+        videos: list[MediaItem] = list(parser.videos)
+
         for child in entry:
             lname = _local_name(child.tag)
             if lname == "enclosure":
                 mtype = child.attrib.get("type", "").lower()
                 url = child.attrib.get("url", "")
-                if url and (mtype.startswith("image/") or not mtype):
+                if url and mtype.startswith("video/"):
+                    resolved_video = urllib.parse.urljoin(feed_url, url.strip())
+                    if all(v.url != resolved_video for v in videos):
+                        videos.append(MediaItem(url=resolved_video))
+                elif url and (mtype.startswith("image/") or not mtype):
                     add_media(url)
             elif lname in ("content", "thumbnail") and "media" in child.tag.lower():
                 mtype = child.attrib.get("type", "").lower()
@@ -533,10 +693,26 @@ def parse_feed(
                 is_retweet=is_retweet,
                 is_reply=is_reply,
                 media=media_items[:MAX_IMAGES],
+                videos=videos,
+                reply_to_id=reply_to_id,
+                reply_to_user=reply_to_user,
+                is_self_reply=is_self_reply,
             )
         )
 
     posts.sort(key=lambda p: p.published_at or datetime.min.replace(tzinfo=timezone.utc))
+
+    # A self-reply without reply context (other feed providers) continues our latest earlier post
+    for idx, post in enumerate(posts):
+        if not post.is_self_reply or post.reply_to_id:
+            continue
+        for prev in reversed(posts[:idx]):
+            if prev.is_retweet or (prev.is_reply and not prev.is_self_reply):
+                continue
+            if post.published_at and prev.published_at and post.published_at - prev.published_at > SELF_THREAD_FALLBACK_WINDOW:
+                break
+            post.reply_to_id = prev.post_id
+            break
     return posts
 
 
@@ -597,8 +773,33 @@ def _truncate_on_word(text: str, max_len: int) -> str:
     return cut.rstrip()
 
 
-def extract_bsky_facets(text: str) -> list[dict[str, Any]]:
-    """Build ATProto richtext facets (links and hashtags) using UTF-8 byte offsets."""
+def apply_mentions(text: str, people: list[Person], platform: str) -> str:
+    """Turn known people into real mentions for one platform.
+
+    - An X handle of someone on the list ("@xhandle") is replaced by their handle on this platform.
+    - A listed name ("Barış Bayraktar") gets their handle added after it: "Barış Bayraktar (@astrobaris…)".
+    People without an account on this platform are left as plain text.
+    """
+    for person in people:
+        handle = person.handle_for(platform)
+        if not handle:
+            continue
+        if person.x:
+            text = re.sub(
+                rf"(?<![\w@])@{re.escape(person.x)}(?![\w@.])",
+                lambda _m, h=handle: h,
+                text,
+                flags=re.IGNORECASE,
+            )
+        if person.name:
+            pattern = re.compile(rf"(?<![\w@]){re.escape(person.name)}(?!\w)(?!\s*\(?\s*{re.escape(handle)})", re.IGNORECASE)
+            if handle.lower() not in text.lower():
+                text = pattern.sub(lambda m, h=handle: f"{m.group(0)} ({h})", text, count=1)
+    return text
+
+
+def extract_bsky_facets(text: str, mention_dids: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """Build ATProto richtext facets (mentions, links and hashtags) using UTF-8 byte offsets."""
     facets: list[dict[str, Any]] = []
     occupied: list[tuple[int, int]] = []
 
@@ -609,6 +810,20 @@ def extract_bsky_facets(text: str) -> list[dict[str, Any]]:
 
     def overlaps(start: int, end: int) -> bool:
         return any(not (end <= s or start >= e) for s, e in occupied)
+
+    for handle, did in (mention_dids or {}).items():
+        for match in re.finditer(rf"(?<![\w@])@{re.escape(handle)}(?![\w.-]*\w)", text, flags=re.IGNORECASE):
+            start, end = match.start(), match.end()
+            if overlaps(start, end):
+                continue
+            b_start, b_end = byte_span(start, end)
+            occupied.append((start, end))
+            facets.append(
+                {
+                    "index": {"byteStart": b_start, "byteEnd": b_end},
+                    "features": [{"$type": "app.bsky.richtext.facet#mention", "did": did}],
+                }
+            )
 
     for match in URL_RE.finditer(text):
         raw_url = match.group(0)
@@ -685,6 +900,34 @@ def download_media(session: requests.Session, items: list[MediaItem]) -> list[Do
     return downloaded
 
 
+def download_video(session: requests.Session, item: MediaItem, *, max_bytes: int = MAX_VIDEO_BYTES) -> DownloadedMedia:
+    """Download one video (streamed, size-capped). Raises if it fails or is too large."""
+    with session.get(item.url, timeout=VIDEO_TIMEOUT, stream=True) as resp:
+        resp.raise_for_status()
+        declared = resp.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            raise ValueError(f"video is {int(declared)} bytes (> {max_bytes})")
+        content_type = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        buf = io.BytesIO()
+        for chunk in resp.iter_content(chunk_size=1 << 20):
+            if not chunk:
+                continue
+            buf.write(chunk)
+            if buf.tell() > max_bytes:
+                raise ValueError(f"video is larger than {max_bytes} bytes")
+    if not content_type.startswith("video/"):
+        guessed, _ = mimetypes.guess_type(urllib.parse.urlparse(item.url).path)
+        content_type = guessed if guessed and guessed.startswith("video/") else "video/mp4"
+    return DownloadedMedia(
+        url=item.url,
+        data=buf.getvalue(),
+        content_type=content_type,
+        alt=item.alt,
+        width=item.width,
+        height=item.height,
+    )
+
+
 def prepare_image_for_bsky(media: DownloadedMedia) -> tuple[bytes, str, int | None, int | None]:
     """Ensure image fits within Bluesky's ~976KB blob limit, resizing/recompressing if needed."""
     if len(media.data) <= BSKY_MAX_IMAGE_BYTES:
@@ -732,7 +975,8 @@ class MastodonClient:
         self.language = language
 
     def _upload_media(self, media: DownloadedMedia) -> str:
-        ext = mimetypes.guess_extension(media.content_type) or ".jpg"
+        is_video = media.content_type.startswith("video/")
+        ext = ".mp4" if media.content_type == "video/mp4" else (mimetypes.guess_extension(media.content_type) or ".jpg")
         files = {"file": (f"upload{ext}", media.data, media.content_type)}
         data = {"description": media.alt} if media.alt else {}
         resp = self.session.post(
@@ -740,15 +984,17 @@ class MastodonClient:
             headers=self.headers,
             files=files,
             data=data,
-            timeout=HTTP_TIMEOUT,
+            timeout=VIDEO_TIMEOUT if is_video else HTTP_TIMEOUT,
         )
         resp.raise_for_status()
         payload = resp.json()
         media_id = str(payload["id"])
 
         if resp.status_code == 202:
-            for _ in range(15):
-                time.sleep(1.0)
+            # Videos are transcoded asynchronously; 206 means "still processing"
+            attempts, delay = (90, 2.0) if is_video else (15, 1.0)
+            for _ in range(attempts):
+                time.sleep(delay)
                 check = self.session.get(
                     f"{self.instance}/api/v1/media/{media_id}",
                     headers=self.headers,
@@ -758,16 +1004,32 @@ class MastodonClient:
                     break
                 if check.status_code != 206:
                     check.raise_for_status()
+            else:
+                raise TimeoutError(f"Mastodon is still processing media {media_id}")
         return media_id
 
-    def post(self, text: str, media_list: list[DownloadedMedia], *, idempotency_key: str) -> str:
-        media_ids = [self._upload_media(m) for m in media_list[:MAX_IMAGES]]
+    def post(
+        self,
+        text: str,
+        media_list: list[DownloadedMedia],
+        *,
+        idempotency_key: str,
+        in_reply_to_id: str | None = None,
+        video: DownloadedMedia | None = None,
+    ) -> str:
+        # Mastodon allows either one video or up to four images per post
+        if video is not None:
+            media_ids = [self._upload_media(video)]
+        else:
+            media_ids = [self._upload_media(m) for m in media_list[:MAX_IMAGES]]
         payload: dict[str, Any] = {
             "status": text,
             "visibility": self.visibility,
         }
         if media_ids:
             payload["media_ids"] = media_ids
+        if in_reply_to_id:
+            payload["in_reply_to_id"] = in_reply_to_id
         if self.language:
             payload["language"] = self.language
 
@@ -799,6 +1061,8 @@ class BlueskyClient:
         self.language = language
         self._did: str | None = None
         self._access_jwt: str | None = None
+        self._service_endpoint: str | None = None  # the account's real PDS (bsky.social is an entryway)
+        self._did_cache: dict[str, str | None] = {}
 
     def _ensure_session(self) -> None:
         if self._did and self._access_jwt:
@@ -812,6 +1076,115 @@ class BlueskyClient:
         data = resp.json()
         self._did = data["did"]
         self._access_jwt = data["accessJwt"]
+        did_doc = data.get("didDoc") if isinstance(data, dict) else None
+        if isinstance(did_doc, dict):
+            for service in did_doc.get("service") or []:
+                if isinstance(service, dict) and str(service.get("id", "")).endswith("#atproto_pds"):
+                    self._service_endpoint = str(service.get("serviceEndpoint") or "").rstrip("/") or None
+
+    def _auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._access_jwt}"}
+
+    def resolve_handle(self, handle: str) -> str | None:
+        """Return the DID for a Bluesky handle (cached); None if it can't be resolved."""
+        handle = handle.lstrip("@").lower()
+        if handle in self._did_cache:
+            return self._did_cache[handle]
+        did: str | None = None
+        try:
+            resp = self.session.get(
+                f"{self.pds_url}/xrpc/com.atproto.identity.resolveHandle",
+                params={"handle": handle},
+                timeout=HTTP_TIMEOUT,
+            )
+            resp.raise_for_status()
+            did = str(resp.json().get("did") or "") or None
+        except Exception as exc:
+            LOG.warning("Could not resolve Bluesky handle %s: %s", handle, exc)
+        self._did_cache[handle] = did
+        return did
+
+    def get_post_ref(self, uri: str) -> tuple[dict[str, str], dict[str, str]]:
+        """Return ({uri,cid} of the post, {uri,cid} of its thread root) for reply references."""
+        self._ensure_session()
+        match = re.match(r"^at://([^/]+)/([^/]+)/([^/]+)$", uri)
+        if not match:
+            raise ValueError(f"Not an AT URI: {uri}")
+        repo, collection, rkey = match.groups()
+        resp = self.session.get(
+            f"{self.pds_url}/xrpc/com.atproto.repo.getRecord",
+            params={"repo": repo, "collection": collection, "rkey": rkey},
+            headers=self._auth(),
+            timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        ref = {"uri": str(data["uri"]), "cid": str(data["cid"])}
+        root = ((data.get("value") or {}).get("reply") or {}).get("root")
+        if isinstance(root, dict) and root.get("uri") and root.get("cid"):
+            return ref, {"uri": str(root["uri"]), "cid": str(root["cid"])}
+        return ref, ref
+
+    def _upload_video(self, video: DownloadedMedia) -> dict[str, Any]:
+        """Upload through Bluesky's video service (transcodes for playback); returns an embed."""
+        self._ensure_session()
+        pds_host = urllib.parse.urlparse(self._service_endpoint or self.pds_url).netloc
+        auth = self.session.get(
+            f"{self.pds_url}/xrpc/com.atproto.server.getServiceAuth",
+            params={
+                "aud": f"did:web:{pds_host}",
+                "lxm": "com.atproto.repo.uploadBlob",
+                "exp": int(time.time()) + 30 * 60,
+            },
+            headers=self._auth(),
+            timeout=HTTP_TIMEOUT,
+        )
+        auth.raise_for_status()
+        service_token = auth.json()["token"]
+
+        resp = self.session.post(
+            f"{BSKY_VIDEO_SERVICE}/xrpc/app.bsky.video.uploadVideo",
+            params={"did": self._did, "name": f"x-crosspost-{int(time.time())}.mp4"},
+            headers={"Authorization": f"Bearer {service_token}", "Content-Type": video.content_type or "video/mp4"},
+            data=video.data,
+            timeout=VIDEO_TIMEOUT,
+        )
+        job: dict[str, Any] = {}
+        try:
+            body = resp.json()
+            job = body.get("jobStatus", body) if isinstance(body, dict) else {}
+        except Exception:
+            body = None
+        # 409 = this exact file was uploaded before; its job id still points at the processed video
+        if resp.status_code >= 400 and not (resp.status_code == 409 and job.get("jobId")):
+            resp.raise_for_status()
+
+        blob = job.get("blob")
+        job_id = job.get("jobId")
+        deadline = time.time() + VIDEO_TIMEOUT
+        while not blob:
+            if not job_id:
+                raise RuntimeError(f"Bluesky video upload returned no job: {body}")
+            if time.time() > deadline:
+                raise TimeoutError(f"Bluesky video job {job_id} did not finish in time")
+            time.sleep(3.0)
+            status = self.session.get(
+                f"{BSKY_VIDEO_SERVICE}/xrpc/app.bsky.video.getJobStatus",
+                params={"jobId": job_id},
+                timeout=HTTP_TIMEOUT,
+            )
+            status.raise_for_status()
+            job = status.json().get("jobStatus", {})
+            if job.get("state") == "JOB_STATE_FAILED":
+                raise RuntimeError(f"Bluesky video processing failed: {job.get('error') or job.get('message')}")
+            blob = job.get("blob")
+
+        embed: dict[str, Any] = {"$type": "app.bsky.embed.video", "video": blob}
+        if video.alt:
+            embed["alt"] = video.alt
+        if video.width and video.height:
+            embed["aspectRatio"] = {"width": video.width, "height": video.height}
+        return embed
 
     def _upload_blob(self, media: DownloadedMedia) -> dict[str, Any]:
         self._ensure_session()
@@ -834,19 +1207,39 @@ class BlueskyClient:
             image_entry["aspectRatio"] = {"width": width, "height": height}
         return image_entry
 
-    def post(self, text: str, media_list: list[DownloadedMedia]) -> str:
+    def post(
+        self,
+        text: str,
+        media_list: list[DownloadedMedia],
+        *,
+        reply_to_uri: str | None = None,
+        video: DownloadedMedia | None = None,
+        mention_handles: list[str] | None = None,
+    ) -> str:
         self._ensure_session()
         record: dict[str, Any] = {
             "$type": "app.bsky.feed.post",
             "text": text,
             "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
-        facets = extract_bsky_facets(text)
+        mention_dids: dict[str, str] = {}
+        for handle in mention_handles or []:
+            handle = handle.lstrip("@")
+            if f"@{handle}".lower() in text.lower():
+                did = self.resolve_handle(handle)
+                if did:
+                    mention_dids[handle] = did
+        facets = extract_bsky_facets(text, mention_dids)
         if facets:
             record["facets"] = facets
         if self.language:
             record["langs"] = [self.language]
-        if media_list:
+        if reply_to_uri:
+            parent, root = self.get_post_ref(reply_to_uri)
+            record["reply"] = {"root": root, "parent": parent}
+        if video is not None:
+            record["embed"] = self._upload_video(video)
+        elif media_list:
             images = [self._upload_blob(m) for m in media_list[:MAX_IMAGES]]
             record["embed"] = {
                 "$type": "app.bsky.embed.images",
@@ -870,9 +1263,9 @@ class BlueskyClient:
 def should_include_post(post: FeedPost, config: Config, *, now: datetime | None = None) -> tuple[bool, str]:
     if post.is_retweet and not config.include_retweets:
         return False, "retweet"
-    if post.is_reply and not config.include_replies:
+    if post.is_reply and not config.include_replies and not (post.is_self_reply and config.include_self_threads):
         return False, "reply"
-    if not post.text and not post.media:
+    if not post.text and not post.media and not post.videos:
         return False, "empty"
     if config.max_post_age_hours > 0 and post.published_at is not None:
         ref_now = now or datetime.now(timezone.utc)
@@ -932,6 +1325,27 @@ def run_sync(
 
     max_posts = limit if limit is not None else config.max_posts_per_run
     processed = 0
+    # Posts from this feed that are not (fully) cross-posted yet; replies to them must wait
+    pending: set[str] = set()
+    dry_posted: set[str] = set()
+    bsky_mention_handles = [p.bluesky for p in config.people if p.bluesky]
+
+    def parent_target(post: FeedPost, platform_key: str) -> tuple[str, str | None]:
+        """Where a post goes on one platform: ("standalone"|"reply"|"defer", parent id on that platform)."""
+        if not post.is_self_reply or not post.reply_to_id:
+            return "standalone", None
+        if dry_run and post.reply_to_id in dry_posted:
+            return "reply", f"(dry-run parent {post.reply_to_id})"
+        parent_state = store.get(post.reply_to_id)
+        if parent_state is not None and parent_state.get(platform_key):
+            return "reply", str(parent_state[platform_key])
+        if post.reply_to_id in pending:
+            return "defer", None
+        if parent_state is not None and not parent_state.get("seeded"):
+            # The parent went out on the other platform but not (yet) on this one: wait for its retry
+            return "defer", None
+        # Parent predates the cross-poster, was filtered out or is gone: post as a normal post
+        return "standalone", None
 
     for post in posts:
         existing = store.get(post.post_id)
@@ -957,45 +1371,108 @@ def run_sync(
             LOG.info("Reached max_posts_per_run (%d); remaining posts will run next cycle.", max_posts)
             break
 
+        masto_mode, masto_parent = parent_target(post, "mastodon_id") if need_mastodon else ("skip", None)
+        bsky_mode, bsky_parent = parent_target(post, "bsky_uri") if need_bsky else ("skip", None)
+        deferred = False
+        if masto_mode == "defer":
+            need_mastodon, deferred = False, True
+        if bsky_mode == "defer":
+            need_bsky, deferred = False, True
+        if not need_mastodon and not need_bsky:
+            LOG.info("Deferring %s until its parent post %s is cross-posted.", post.post_id, post.reply_to_id)
+            pending.add(post.post_id)
+            continue
+
+        video_item = post.videos[0] if (post.videos and config.include_videos) else None
         suffix = post.x_url if config.append_x_link else ""
-        masto_text = format_post_text(post.text, limit=config.mastodon_char_limit, suffix=suffix)
-        bsky_text = format_post_text(post.text, limit=config.bsky_char_limit, suffix=suffix)
+        masto_body = apply_mentions(post.text, config.people, "mastodon")
+        bsky_body = apply_mentions(post.text, config.people, "bluesky")
+        masto_text = format_post_text(masto_body, limit=config.mastodon_char_limit, suffix=suffix)
+        bsky_text = format_post_text(bsky_body, limit=config.bsky_char_limit, suffix=suffix)
+        # Used when a video can't be carried over: the X link lets people watch it there
+        masto_text_link = format_post_text(masto_body, limit=config.mastodon_char_limit, suffix=post.x_url)
+        bsky_text_link = format_post_text(bsky_body, limit=config.bsky_char_limit, suffix=post.x_url)
 
         if dry_run:
             LOG.info(
-                "[DRY-RUN] post_id=%s media=%d\n  Mastodon (%s): %s\n  Bluesky  (%s): %s",
+                "[DRY-RUN] post_id=%s images=%d video=%s reply_to=%s\n  Mastodon (%s): %s\n  Bluesky  (%s): %s",
                 post.post_id,
-                len(post.media),
-                "yes" if need_mastodon else "skip",
+                0 if video_item else len(post.media),
+                video_item.url if video_item else "no",
+                post.reply_to_id if post.is_self_reply else "-",
+                f"reply to {masto_parent}" if masto_mode == "reply" else ("yes" if need_mastodon else "skip"),
                 masto_text.replace("\n", " \\n "),
-                "yes" if need_bsky else "skip",
+                f"reply to {bsky_parent}" if bsky_mode == "reply" else ("yes" if need_bsky else "skip"),
                 bsky_text.replace("\n", " \\n "),
             )
+            dry_posted.add(post.post_id)
             processed += 1
             continue
 
-        downloaded_media = download_media(http, post.media) if post.media else []
+        video: DownloadedMedia | None = None
+        if video_item is not None:
+            try:
+                video = download_video(http, video_item)
+                LOG.info("Downloaded video for %s (%d bytes)", post.post_id, len(video.data))
+            except Exception as exc:
+                LOG.warning("Could not download video for %s (%s); posting with the X link instead.", post.post_id, exc)
+        downloaded_media = download_media(http, post.media) if (post.media and video_item is None) else []
+        video_missing = video_item is not None and video is None
+
         masto_id: str | None = None
         bsky_uri: str | None = None
+        failed = False
 
         if need_mastodon and mastodon is not None:
             try:
-                masto_id = mastodon.post(masto_text, downloaded_media, idempotency_key=post.post_id)
-                LOG.info("Posted %s to Mastodon (id=%s)", post.post_id, masto_id)
+                try:
+                    masto_id = mastodon.post(
+                        masto_text_link if video_missing else masto_text,
+                        downloaded_media,
+                        idempotency_key=post.post_id,
+                        in_reply_to_id=masto_parent,
+                        video=video,
+                    )
+                except Exception as exc:
+                    if video is None:
+                        raise
+                    LOG.warning("Mastodon video upload failed for %s (%s); posting with the X link instead.", post.post_id, exc)
+                    masto_id = mastodon.post(
+                        masto_text_link, [], idempotency_key=f"{post.post_id}-link", in_reply_to_id=masto_parent
+                    )
+                LOG.info("Posted %s to Mastodon (id=%s%s)", post.post_id, masto_id, ", reply" if masto_parent else "")
             except Exception as exc:
                 LOG.error("Mastodon post failed for %s: %s", post.post_id, exc)
                 errors += 1
+                failed = True
 
         if need_bsky and bluesky is not None:
             try:
-                bsky_uri = bluesky.post(bsky_text, downloaded_media)
-                LOG.info("Posted %s to Bluesky (uri=%s)", post.post_id, bsky_uri)
+                try:
+                    bsky_uri = bluesky.post(
+                        bsky_text_link if video_missing else bsky_text,
+                        downloaded_media,
+                        reply_to_uri=bsky_parent,
+                        video=video,
+                        mention_handles=bsky_mention_handles,
+                    )
+                except Exception as exc:
+                    if video is None:
+                        raise
+                    LOG.warning("Bluesky video upload failed for %s (%s); posting with the X link instead.", post.post_id, exc)
+                    bsky_uri = bluesky.post(
+                        bsky_text_link, [], reply_to_uri=bsky_parent, mention_handles=bsky_mention_handles
+                    )
+                LOG.info("Posted %s to Bluesky (uri=%s%s)", post.post_id, bsky_uri, ", reply" if bsky_parent else "")
             except Exception as exc:
                 LOG.error("Bluesky post failed for %s: %s", post.post_id, exc)
                 errors += 1
+                failed = True
 
         if masto_id is not None or bsky_uri is not None:
             store.upsert_result(post, mastodon_id=masto_id, bsky_uri=bsky_uri)
+        if failed or deferred:
+            pending.add(post.post_id)
 
         processed += 1
 

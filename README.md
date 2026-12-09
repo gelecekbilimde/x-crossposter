@@ -8,7 +8,10 @@ Automatically cross-posts X (Twitter) posts from an RSS/Atom feed (Nitter, RSSHu
 - **Per-platform state tracking** (`state.json`) — canonicalizes posts by tweet ID so switching RSS providers will not duplicate posts. If one platform fails temporarily, the next run retries only that platform.
 - **Media support** — downloads up to 4 images per post with alt text, attaches them to Mastodon (`/api/v2/media`) and Bluesky (`uploadBlob`), automatically compresses images >976 KB for Bluesky, and attaches image `aspectRatio` metadata.
 - **Bluesky rich-text facets** — computes UTF-8 byte offsets for URLs and Unicode `#hashtags` (including Turkish characters `ğüşıöçĞÜŞİÖÇ`) so links and tags are clickable.
-- **Smart filtering & formatting** — skips retweets/replies by default, rewrites Nitter links back to `x.com`, truncates cleanly on word boundaries, and caps posts per run.
+- **Videos** — the post's video is downloaded (up to 100 MB) and uploaded to Mastodon and to Bluesky (through Bluesky's video service, with aspect ratio). If a platform rejects it (too big or too long for that server, daily limit, etc.), the post goes out there with the X link instead so people can watch it on X.
+- **Threads** — our own threads stay threads: a reply to `@gelecekbilimde` is posted as a reply under the matching Mastodon/Bluesky post. If the parent failed on a platform, its replies wait for the retry instead of going out on their own. Replies to other people are still skipped. (Needs `includeReplies=1&includeReplyContext=1` on the RSSHub feed, which is the workflow default.)
+- **Mentions for people without X** — `people.yml` lists team members with their Mastodon/Bluesky handles. When a post contains a listed name (e.g. in the credits) or X @handle, they are tagged on each platform: `Barış Bayraktar (@astrobaris@scicomm.xyz)` on Mastodon, a real `@astrobaris.bsky.social` mention on Bluesky. Add people by editing `people.yml`.
+- **Smart filtering & formatting** — skips retweets and replies to others by default, rewrites Nitter links back to `x.com`, truncates cleanly on word boundaries, and caps posts per run.
 - **Runs anywhere** — works via **GitHub Actions**, **systemd user timer**, or **cron**.
 
 ---
@@ -66,7 +69,7 @@ To get the cookie: log into the spare account on x.com in a browser, open DevToo
      - `X_RSS_URLS` (optional; leave it unset to use the built-in RSSHub feed, or set your own comma-separated feed URLs)
      - `MASTODON_INSTANCE` (e.g. `https://mastodon.social`)
      - `BSKY_HANDLE` (e.g. `gelecekbilimde.bsky.social`)
-     - Optional overrides: `X_USERNAME`, `POST_LANGUAGE`, `INCLUDE_RETWEETS`, `INCLUDE_REPLIES`, `APPEND_X_LINK`, `MAX_POSTS_PER_RUN`, `MAX_POST_AGE_HOURS`, `MASTODON_VISIBILITY`, `MASTODON_CHAR_LIMIT`, `BSKY_CHAR_LIMIT`, `BSKY_PDS_URL`.
+     - Optional overrides: `X_USERNAME`, `POST_LANGUAGE`, `INCLUDE_RETWEETS`, `INCLUDE_REPLIES`, `INCLUDE_SELF_THREADS` (default true), `INCLUDE_VIDEOS` (default true), `APPEND_X_LINK`, `MAX_POSTS_PER_RUN`, `MAX_POST_AGE_HOURS`, `MASTODON_VISIBILITY`, `MASTODON_CHAR_LIMIT`, `BSKY_CHAR_LIMIT`, `BSKY_PDS_URL`.
 2. Go to **Actions -> Cross-post X to Mastodon & Bluesky -> Run workflow** with **`init_state = true`** once to seed the `state` branch without posting old items.
 3. Subsequent scheduled runs will automatically cross-post new X posts.
 

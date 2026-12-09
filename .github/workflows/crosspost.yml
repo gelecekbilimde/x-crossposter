@@ -79,12 +79,15 @@ jobs:
       - name: Run cross-poster
         id: run_crossposter
         env:
-          # Default: the local RSSHub feed (replies and retweets excluded server-side).
-          X_RSS_URLS: ${{ vars.X_RSS_URLS || format('http://localhost:1200/twitter/user/{0}/excludeReplies=1&includeRts=0', vars.X_USERNAME || 'gelecekbilimde') }}
+          # Default: the local RSSHub feed. Replies are fetched (with their parent post) so the script
+          # can keep our own threads; replies to other people and reposts are still skipped.
+          X_RSS_URLS: ${{ vars.X_RSS_URLS || format('http://localhost:1200/twitter/user/{0}/includeReplies=1&includeRts=0&includeReplyContext=1', vars.X_USERNAME || 'gelecekbilimde') }}
           X_USERNAME: ${{ vars.X_USERNAME || 'gelecekbilimde' }}
           POST_LANGUAGE: ${{ vars.POST_LANGUAGE || 'tr' }}
           INCLUDE_RETWEETS: ${{ vars.INCLUDE_RETWEETS || 'false' }}
           INCLUDE_REPLIES: ${{ vars.INCLUDE_REPLIES || 'false' }}
+          INCLUDE_SELF_THREADS: ${{ vars.INCLUDE_SELF_THREADS || 'true' }}
+          INCLUDE_VIDEOS: ${{ vars.INCLUDE_VIDEOS || 'true' }}
           APPEND_X_LINK: ${{ vars.APPEND_X_LINK || 'false' }}
           REWRITE_NITTER_LINKS: ${{ vars.REWRITE_NITTER_LINKS || 'true' }}
           MAX_POSTS_PER_RUN: ${{ vars.MAX_POSTS_PER_RUN || '5' }}
