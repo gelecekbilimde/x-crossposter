@@ -467,6 +467,24 @@
       "seeded": false,
       "updated_at": "2026-12-11T07:37:03.274093+00:00",
       "x_url": "https://x.com/gelecekbilimde/status/2131289128650318319"
+    },
+    "2131337949660762274": {
+      "bsky_uri": "at://did:plc:n64tz6metyml4psllkyh7fcv/app.bsky.feed.post/3n4fasinb2d2l",
+      "created_at": "2026-12-11T11:07:00.876476+00:00",
+      "mastodon_id": "117767354358659119",
+      "published_at": "2026-12-11T10:39:00+00:00",
+      "seeded": false,
+      "updated_at": "2026-12-11T11:07:00.876476+00:00",
+      "x_url": "https://x.com/gelecekbilimde/status/2131337949660762274"
+    },
+    "2131337950000497070": {
+      "bsky_uri": "at://did:plc:n64tz6metyml4psllkyh7fcv/app.bsky.feed.post/3n4fasjw5yx2d",
+      "created_at": "2026-12-11T11:07:01.391142+00:00",
+      "mastodon_id": "117767354513455022",
+      "published_at": "2026-12-11T10:39:00+00:00",
+      "seeded": false,
+      "updated_at": "2026-12-11T11:07:01.391142+00:00",
+      "x_url": "https://x.com/gelecekbilimde/status/2131337950000497070"
     }
   },
   "version": 1
